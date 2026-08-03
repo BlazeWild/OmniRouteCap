@@ -33,18 +33,25 @@ model:
   lr_scratch: 1.0e-4
   lr_lora: 2.0e-4
   weight_decay: 0.05
-  warmup_ratio: 0.05
+  warmup_ratio: 0.0
   min_lr_ratio: 0.10
   max_caption_len_train: 50
   max_new_tokens_eval: 60
 
   cocap_model:
     use_lora: true
+    # Frozen vision tower: "siglip2" (local timm SigLIP2 checkpoint, computed
+    # online — no pre-extraction) or "clip" (CLIP ViT-B/16). The per-GOP summary
+    # token (SigLIP2 MAP-pool / CLIP CLS) feeds the modality projector + GPT-2.
+    vision_backbone: "siglip2"
+    # CLS-only baseline: GPT-2 reads only the per-GOP CLIP CLS tokens. No motion
+    # vectors, no Action Encoder / Budget Allocator / Patch Router. Flip to false
+    # to run the full AGDTR pipeline again.
+    cls_only: true
     # 0.0 = disabled. Forces multi-block usage by zeroing one block at random
-    # during training. Confirmed via tools/probe_attribution.py at epoch 5 that
-    # GPT-2 was reading 88% of visual attention from CLS — so this is on at
-    # 0.20 to push it toward Action+Patch.
-    block_dropout_p: 0.20
+    # during training. Must stay 0.0 while cls_only=true (there is only one
+    # block); the model also force-disables it in that case.
+    block_dropout_p: 0.0
     # Compute caption→visual attention attribution every N train forwards.
     # 0 disables. 200 ≈ once every ~7s; negligible cost, huge diagnostic value.
     attn_probe_every: 200
@@ -64,7 +71,7 @@ trainer:
   devices: 1
   strategy: "auto"
   max_epochs: 20
-  accumulate_grad_batches: 2
+  accumulate_grad_batches: 4
   gradient_clip_val: 1.0
   log_every_n_steps: 10
   num_sanity_val_steps: 0
@@ -101,9 +108,9 @@ trainer:
 train_dataloader:
   dataset:
     split: "train"
-  num_workers: 8
-  batch_size: 4
-  prefetch_factor: 2
+  num_workers: 2
+  batch_size: 2
+  prefetch_factor: 1
   persistent_workers: true
   shuffle: true
   pin_memory: true
@@ -112,9 +119,9 @@ train_dataloader:
 val_dataloader:
   dataset:
     split: "val"
-  num_workers: 4
-  batch_size: 4
-  prefetch_factor: 2
+  num_workers: 2
+  batch_size: 2
+  prefetch_factor: 1
   persistent_workers: true
   shuffle: false
   pin_memory: true

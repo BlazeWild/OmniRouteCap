@@ -49,8 +49,12 @@ class VATEXCaptioningDataset(data.Dataset):
             max_gops_per_video: int = 8,
             max_videos_per_split: int = -1,
             captions_per_video: int = 1,
+            rgb_frames_only: bool = False,
     ):
         self.split = split
+        # CLS-only baseline path: decode plain RGB frames for CLIP and skip all
+        # compressed-domain / motion-vector parsing (no cv_reader needed).
+        self.rgb_frames_only = bool(rgb_frames_only)
         self.video_root = video_root
         self.video_root_mp4 = video_root_mp4
         self.video_root_pt = video_root_pt
@@ -285,6 +289,16 @@ class VATEXCaptioningDataset(data.Dataset):
             video = torch.load(self._get_video_path(video_id), map_location="cpu", weights_only=False)
             if "motion_vectors" in video and "motion_vector" not in video:
                 video["motion_vector"] = video["motion_vectors"]
+            # SigLIP2 naming compatibility: map siglip2_* feature keys onto the
+            # legacy clip_* keys the model consumes (same summary/spatial tokens).
+            for sg_key, clip_key in (
+                ("siglip2_i_cls", "clip_i_cls"),
+                ("siglip2_i_spatial", "clip_i_spatial"),
+                ("siglip2_p_cls", "clip_p_cls"),
+                ("siglip2_p_spatial", "clip_p_spatial"),
+            ):
+                if clip_key not in video and sg_key in video:
+                    video[clip_key] = video[sg_key]
             if "clip_i_cls" in video and torch.is_tensor(video["clip_i_cls"]):
                 video["clip_i_cls"] = video["clip_i_cls"].float()
             if "clip_i_spatial" in video and torch.is_tensor(video["clip_i_spatial"]):
@@ -307,6 +321,24 @@ class VATEXCaptioningDataset(data.Dataset):
                 video_mask = torch.ones((g,), dtype=torch.int)
             return video, video_mask
 
+        if self.rgb_frames_only:
+            # CLS-only baseline: just RGB frames for CLIP. No motion vectors.
+            video = self._read_rgb_frames(video_id)
+            if self.transform is not None:
+                video = self.transform(video)
+            gops = int(video["iframe"].shape[0])
+            # Dummy motion placeholders so the batch carries the keys the LM
+            # expects; the cls_only model never reads them.
+            video["motion_vector"] = torch.zeros((gops, 1, 2, 56, 56), dtype=torch.float32)
+            video["input_mask_mv"] = torch.zeros((gops, 1), dtype=torch.long)
+            video["input_mask_gop"] = torch.zeros((gops,), dtype=torch.long)
+            if self.max_frames and self.max_frames > 0:
+                video = self._fit_to_max_gops(video, self.max_frames)
+                video_mask = torch.ones((self.max_frames,), dtype=torch.int)
+            else:
+                video_mask = torch.ones((gops,), dtype=torch.int)
+            return video, video_mask
+
         # Dynamic GOP extraction for full multi-GOP sample.
         video, video_mask = get_video(video_reader=self.video_reader,
                                       video_path=self._get_video_path(video_id),
@@ -320,9 +352,64 @@ class VATEXCaptioningDataset(data.Dataset):
             video_mask = torch.ones((self.max_frames,), dtype=torch.int)
         return video, video_mask
 
+    def _read_rgb_frames(self, video_id: str) -> dict:
+        """Decode max_frames RGB frames uniformly for the CLS-only CLIP path.
+
+        No compressed-domain parsing, no motion vectors, no cv_reader — just
+        pixels for CLIP to encode. decord first, cv2 as fallback. Always returns
+        exactly `max_frames` frames (np.linspace sampling, with replacement for
+        very short clips), shaped [n, 3, H, W] in [0, 1] under key "iframe".
+        """
+        import numpy as np
+
+        path = self._get_video_path(video_id)
+        n = int(self.max_frames) if (self.max_frames and self.max_frames > 0) else 8
+
+        frames = None
+        try:
+            import decord
+            decord.bridge.set_bridge("torch")
+            with _suppress_c_stderr():
+                vr = decord.VideoReader(path, num_threads=1)
+            total = int(len(vr))
+            if total < 1:
+                raise RuntimeError("video read failed: empty decode")
+            idxs = np.linspace(0, total - 1, num=n).round().astype(int).tolist()
+            frames = vr.get_batch(idxs)  # [n, H, W, 3] uint8 torch
+            del vr
+        except Exception as exc:
+            import cv2
+            with _suppress_c_stderr():
+                cap = cv2.VideoCapture(path)
+            total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+            if total < 1:
+                cap.release()
+                raise RuntimeError(f"video read failed: {exc}")
+            idxs = np.linspace(0, total - 1, num=n).round().astype(int).tolist()
+            out = []
+            for fi in idxs:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, int(fi))
+                ok, fr = cap.read()
+                if not ok:
+                    cap.release()
+                    raise RuntimeError(f"cv2 failed to decode frame {fi}")
+                out.append(cv2.cvtColor(fr, cv2.COLOR_BGR2RGB))
+            cap.release()
+            frames = torch.from_numpy(np.stack(out, axis=0))  # [n, H, W, 3] uint8
+
+        iframe = frames.permute(0, 3, 1, 2).contiguous().float() / 255.0  # [n, 3, H, W]
+        return {"iframe": iframe}
+
     @staticmethod
     def _fit_to_max_gops(video: dict, max_gops: int) -> dict:
+        # Uniformly subsample max_gops GOPs across the WHOLE clip when there are
+        # more than max_gops. Truncating to the first max_gops (the old v[:N])
+        # drops the tail of long videos (the _new set has 10 GOPs for most clips
+        # but max_frames=8), so the model never saw the end — a uniform CIDEr
+        # hit. linspace mirrors the preextraction script's _subsample_gops so
+        # load-time selection matches a re-extraction with --max-gops-per-video.
         out = {}
+        sub_idx = None  # shared across all per-GOP tensors so streams stay aligned
         for k, v in video.items():
             if not torch.is_tensor(v):
                 out[k] = v
@@ -330,8 +417,12 @@ class VATEXCaptioningDataset(data.Dataset):
             if v.ndim == 0:
                 out[k] = v
                 continue
-            if v.shape[0] >= max_gops:
-                out[k] = v[:max_gops]
+            if v.shape[0] > max_gops:
+                if sub_idx is None or sub_idx.numel() != max_gops or int(sub_idx.max()) >= v.shape[0]:
+                    sub_idx = torch.linspace(0, v.shape[0] - 1, steps=max_gops).round().long()
+                out[k] = v.index_select(0, sub_idx)
+            elif v.shape[0] == max_gops:
+                out[k] = v
             else:
                 pad_shape = (max_gops - v.shape[0],) + tuple(v.shape[1:])
                 if k == "input_mask_gop":
@@ -508,7 +599,7 @@ class VATEXCaptioningDataset(data.Dataset):
             # the final EOS as a supervised target.
             input_labels[input_mask == 0] = -100
 
-            if (not self.use_pt_features) and (getattr(video_readers_mod, "cv_reader", None) is None):
+            if (not self.use_pt_features) and (not self.rgb_frames_only) and (getattr(video_readers_mod, "cv_reader", None) is None):
                 raise RuntimeError(
                     "cv_reader is required for compressed-domain GOP parsing and true H.264 motion vectors."
                 )

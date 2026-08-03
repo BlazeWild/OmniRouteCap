@@ -48,6 +48,22 @@ class CoCapLM(pl.LightningModule):
         self.model = cocap_model
         self.loss = loss
         self.use_preextracted_features = bool(use_preextracted_features)
+
+        # With pre-extracted features the visual tokens come straight from the
+        # .pt files, so the frozen vision tower (CLIP / SigLIP2) is never called.
+        # Drop it here — before Lightning moves the module to the GPU — so it
+        # doesn't waste VRAM or load time. Done in __init__ (not on_fit_start)
+        # to guarantee it never reaches the device.
+        if self.use_preextracted_features:
+            dropped = []
+            if getattr(self.model, "clip", None) is not None:
+                self.model.clip = None
+                dropped.append("clip")
+            if getattr(self.model, "siglip", None) is not None:
+                self.model.siglip = None
+                dropped.append("siglip")
+            if dropped:
+                logger.info("use_preextracted_features=True -> dropped unused vision tower(s): %s", ", ".join(dropped))
         self.init_motion_ckpt = init_motion_ckpt
 
         self.lr_scratch = float(lr_scratch)
@@ -66,6 +82,113 @@ class CoCapLM(pl.LightningModule):
 
         self.batch_res = None
         self._best_val_cider = None
+
+        # Per-epoch probe accumulators (train + val), printed by _print_probe_report.
+        self._probe_train_sum = defaultdict(float)
+        self._probe_train_cnt = defaultdict(int)
+        self._probe_val_sum = defaultdict(float)
+        self._probe_val_cnt = defaultdict(int)
+
+    _PROBE_KEYS = (
+        "attn_cls_mass", "attn_act_mass", "attn_patch_mass",
+        "cls_norm_post", "act_norm_post", "patch_norm_post",
+        "gate_mean", "budget_std", "patch_diversity",
+        "cls_within_pairc", "patch_within_pairc",
+        "motion_within_pairc", "residual_within_pairc", "action_within_pairc",
+        "ae_attn_motion", "ae_attn_residual", "ae_patch_top10",
+        "router_cls_act_agree", "router_patch_top10",
+    )
+
+    @staticmethod
+    def _probe_add(sum_store: dict, cnt_store: dict, key: str, value: Any) -> None:
+        if value is None:
+            return
+        if torch.is_tensor(value):
+            value = float(value.detach().float().cpu())
+        if not isinstance(value, float) or not math.isfinite(value):
+            return
+        sum_store[key] += value
+        cnt_store[key] += 1
+
+    @staticmethod
+    def _probe_avg(sum_store: dict, cnt_store: dict, key: str) -> float:
+        n = cnt_store.get(key, 0)
+        return float("nan") if n == 0 else float(sum_store.get(key, 0.0)) / float(n)
+
+    def _probe_accumulate(self, phase: str, output: dict) -> None:
+        if not isinstance(output, dict):
+            return
+        sum_store, cnt_store = (self._probe_train_sum, self._probe_train_cnt) if phase == "train" \
+            else (self._probe_val_sum, self._probe_val_cnt)
+        for k in self._PROBE_KEYS:
+            self._probe_add(sum_store, cnt_store, k, output.get(k, None))
+        # Normalize the GPT-2 caption->visual attention into shares.
+        cm, am, pm = output.get("attn_cls_mass"), output.get("attn_act_mass"), output.get("attn_patch_mass")
+        vals = []
+        for v in (cm, am, pm):
+            vals.append(float(v.detach().float().cpu()) if torch.is_tensor(v) else None)
+        if all(v is not None for v in vals):
+            total = sum(vals)
+            if math.isfinite(total) and total > 1e-8:
+                self._probe_add(sum_store, cnt_store, "attn_share_cls", vals[0] / total)
+                self._probe_add(sum_store, cnt_store, "attn_share_act", vals[1] / total)
+                self._probe_add(sum_store, cnt_store, "attn_share_patch", vals[2] / total)
+
+    def _print_probe_report(self, phase: str) -> None:
+        def _fmt(v: float, signed: bool = False) -> str:
+            if not math.isfinite(v):
+                return "n/a"
+            return f"{v:+.4f}" if signed else f"{v:.4f}"
+
+        sum_store, cnt_store = (self._probe_train_sum, self._probe_train_cnt) if phase == "train" \
+            else (self._probe_val_sum, self._probe_val_cnt)
+        cls_only = bool(getattr(self.model, "cls_only", False))
+        g = lambda k: self._probe_avg(sum_store, cnt_store, k)
+
+        n_attn = int(cnt_store.get("attn_share_cls", 0))
+        lines = [
+            "",
+            "╔══════════════════════════════════════════════════════════════════════╗",
+            f"║  PHASE-2 PROBE ({phase.upper():5s}) — Epoch {int(self.current_epoch):02d}  cls_only={cls_only}",
+            "╠══════════════════════════════════════════════════════════════════════╣",
+            "║  MODULE 1 · VISION ENCODER  (CLS tokens → GPT-2 prefix)",
+            "║    INPUT  cosine(CLS_i, CLS_j across GOPs):  "
+            f"pairc={_fmt(g('cls_within_pairc'), True)}",
+            "║    ↳ high (>0.9) → per-GOP summaries near-duplicate; GPT-2 sees",
+            "║      almost the same vector for every frame  → weak captions",
+            "║",
+            "║  MODULE 2 · ACTION ENCODER  (motion+residual → action queries → patches)",
+            "║    INPUT  motion tokens pairc:    "
+            f"{_fmt(g('motion_within_pairc'), True)}  (lower=more diverse across GOPs)",
+            "║    INPUT  residual tokens pairc:  "
+            f"{_fmt(g('residual_within_pairc'), True)}",
+            "║    ATTN   fuser attention over patches top-10 mass: "
+            f"{_fmt(g('ae_patch_top10'))}",
+            "║           (→1 = collapsed to a few patches; ~0.10 = spread)",
+            "║    OUTPUT action tokens pairc:    "
+            f"{_fmt(g('action_within_pairc'), True)}",
+            "║",
+            "║  MODULE 3 · AGDTR PATCH ROUTER  (cls+action queries score all patches)",
+            "║    ATTN   CLS-query vs action-query agreement: "
+            f"{_fmt(g('router_cls_act_agree'), True)}",
+            "║           (→+1 = same patches selected; →−1 = opposing selection)",
+            "║    ATTN   router patch top-10 mass: "
+            f"{_fmt(g('router_patch_top10'))}",
+            "║    OUTPUT routed patch tokens pairc: "
+            f"{_fmt(g('patch_within_pairc'), True)}",
+            "║    HEALTH gate_mean={:<8s}  budget_std={:<8s}  patch_diversity={}".format(
+                _fmt(g("gate_mean")), _fmt(g("budget_std")), _fmt(g("patch_diversity"))),
+            "║",
+            "║  MODULE 4 · MODALITY PROJECTOR  (per-stream post-projection norms)",
+            f"║    norm_cls={_fmt(g('cls_norm_post'))}  norm_act={_fmt(g('act_norm_post'))}  norm_patch={_fmt(g('patch_norm_post'))}",
+            "║    ↳ streams should be ~equal magnitude; big gap → GPT-2 ignores small ones",
+            "║",
+            "║  MODULE 5 · GPT-2  (caption token attention mass over visual prefix)",
+            f"║    share_cls={_fmt(g('attn_share_cls'))}  share_act={_fmt(g('attn_share_act'))}  share_patch={_fmt(g('attn_share_patch'))}  (probe steps={n_attn})",
+            "║    ↳ in cls_only act/patch are always 0; share_cls should be ~1.0",
+            "╚══════════════════════════════════════════════════════════════════════╝",
+        ]
+        self.print("\n".join(lines))
 
     def on_fit_start(self) -> None:
         if self.init_motion_ckpt and os.path.isfile(self.init_motion_ckpt):
@@ -235,6 +358,7 @@ class CoCapLM(pl.LightningModule):
         del batch_idx
         output = self._run_model(batch)
         loss = self.loss(target=batch, output=output)
+        self._probe_accumulate("train", output)
 
         bsz = batch["input_labels"].size(0)
         self.log("train_loss", loss, on_step=True, on_epoch=True, prog_bar=True, logger=True, batch_size=bsz, sync_dist=True)
@@ -266,9 +390,13 @@ class CoCapLM(pl.LightningModule):
         return loss
 
     def validation_step(self, batch, batch_idx):
-        del batch_idx
+        # Force the GPT-2 attention probe on the first val batch so the VAL probe
+        # report has attention numbers (self.training is False during val).
+        if hasattr(self.model, "force_probe"):
+            self.model.force_probe = (int(batch_idx) == 0)
         output = self._run_model(batch)
         val_loss = self.loss(target=batch, output=output)
+        self._probe_accumulate("val", output)
         bsz = batch["input_labels"].size(0)
         self.log("val_loss", val_loss, on_step=False, on_epoch=True, prog_bar=True, logger=True, batch_size=bsz, sync_dist=True)
 
@@ -323,6 +451,8 @@ class CoCapLM(pl.LightningModule):
             "results": defaultdict(list),
             "external_data": {"used": "true", "details": "focalcap_phase2"},
         }
+        self._probe_val_sum = defaultdict(float)
+        self._probe_val_cnt = defaultdict(int)
 
     def on_validation_epoch_end(self) -> None:
         if self.batch_res is None:
@@ -380,6 +510,8 @@ class CoCapLM(pl.LightningModule):
                                 os.path.join(mod_dir, "router_best.pt"),
                             )
 
+            self._print_probe_report("val")
+
         if dist.is_initialized():
             dist.barrier()
 
@@ -412,13 +544,34 @@ class CoCapLM(pl.LightningModule):
             torch.save(router_payload, os.path.join(mod_dir, "router_last.pt"))
             torch.save(router_payload, os.path.join(phase_dir, f"router-epoch{ep:03d}-step{st}.pt"))
 
+        # Print the TRAIN probe report for the epoch, then reset its accumulator.
+        self._print_probe_report("train")
+        self._probe_train_sum = defaultdict(float)
+        self._probe_train_cnt = defaultdict(int)
+
 
 _BASE_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+
+def _resolve_siglip2_path() -> str:
+    """Local-only SigLIP2 timm checkpoint dir (no HuggingFace / network)."""
+    candidates = [
+        os.path.join(_BASE_DIR, "model_zoo", "siglip2_model"),
+        os.path.join(os.path.dirname(_BASE_DIR), "Distilled-Motion-MAE", "model_zoo", "siglip2_model"),
+    ]
+    for c in candidates:
+        if os.path.isdir(c):
+            return c
+    # Fall back to the first candidate; the backbone raises a clear error if missing.
+    return candidates[0]
+
 
 focalcap_phase2_cfg = builds(
     FocalCapPhase2,
     gpt2_model_path=os.path.join(_BASE_DIR, "model_zoo", "gpt2_model"),
     clip_state_dict=os.path.join(_BASE_DIR, "model_zoo", "clip_model", "ViT-B-16.pt"),
+    vision_backbone="siglip2",
+    siglip2_model_path=_resolve_siglip2_path(),
     motion_encoder=builds(MotionTransformer, populate_full_signature=True),
     populate_full_signature=True,
 )

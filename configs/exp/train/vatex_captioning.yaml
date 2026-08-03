@@ -8,4 +8,5 @@ defaults:
   - _self_
 
 trainer:
-  default_root_dir: "./logs/vatex_captioning/phase2_oneshot"
+  default_root_dir: "./logs/vatex_captioning/cls_baseline_3k"
+  max_epochs: 5

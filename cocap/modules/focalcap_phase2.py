@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 
+import logging
 import os
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -7,6 +8,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from transformers import GPT2LMHeadModel
+
+logger = logging.getLogger(__name__)
 
 try:
     from peft import LoraConfig, get_peft_model
@@ -18,6 +21,7 @@ except Exception:
 
 from cocap.modules.clip.model import build_model as build_clip
 from cocap.modules.compressed_video.motion_encoder import _build_2d_sincos_pos_embed
+from cocap.modules.siglip.siglip_backbone import SigLIP2Backbone
 
 
 class CrossAttentionBlock(nn.Module):
@@ -76,6 +80,7 @@ class ActionEncoder(nn.Module):
             CrossAttentionBlock(d_model=768, nhead=8, dim_feedforward=3072, dropout=0.1),
         ])
         self.final_ln = nn.LayerNorm(768)
+        self.attn_probe = {}
 
     def forward(
         self,
@@ -93,8 +98,26 @@ class ActionEncoder(nn.Module):
 
         kv = clip_patches_768 + self.patch_pos_embed.to(device=clip_patches_768.device, dtype=clip_patches_768.dtype)
 
-        for layer in self.layers:
-            q, _ = layer(q, kv, need_weights=False)
+        patch_w_last = None
+        n_layers = len(self.layers)
+        for i, layer in enumerate(self.layers):
+            want = (i == n_layers - 1)
+            q, w = layer(q, kv, need_weights=want)
+            if want:
+                patch_w_last = w
+
+        # Internal-attention probe (never affects q). How concentrated the action
+        # queries' attention is over the 196 patches. (This ActionEncoder feeds
+        # motion/residual as queries, not keys, so motion/residual attention split
+        # is n/a here — left NaN.)
+        _nan = torch.tensor(float("nan"), device=q.device)
+        self.attn_probe = {"ae_attn_motion": _nan, "ae_attn_residual": _nan, "ae_patch_top10": _nan}
+        try:
+            pw = patch_w_last.float().mean(dim=1).mean(dim=1)   # [B, npatch]
+            k = min(10, int(pw.shape[-1]))
+            self.attn_probe["ae_patch_top10"] = pw.topk(k, dim=-1).values.sum(dim=-1).mean().detach()
+        except Exception:
+            pass
 
         q = self.final_ln(q)
         return q[:, :8, :]
@@ -159,6 +182,7 @@ class PatchRouter(nn.Module):
     def __init__(self):
         super().__init__()
         self.scorer = CrossAttentionBlock(d_model=768, nhead=8, dim_feedforward=3072, dropout=0.1)
+        self.attn_probe = {}
 
     def _pack_fixed(
         self,
@@ -203,6 +227,21 @@ class PatchRouter(nn.Module):
 
         _, attn_w = self.scorer(q, kv, need_weights=True)
         raw = attn_w.mean(dim=1).mean(dim=1).reshape(bsz, gops, npatch)
+
+        # AGDTR internal-attention probe (never affects routing). q row 0 = CLS
+        # query, rows 1..8 = action queries. agree = cosine between where CLS vs
+        # action look over patches; top10 = patch-score concentration.
+        _rnan = torch.tensor(float("nan"), device=raw.device)
+        self.attn_probe = {"router_cls_act_agree": _rnan, "router_patch_top10": _rnan}
+        try:
+            aw = attn_w.float().mean(dim=1)                 # [bg, 9, npatch]
+            self.attn_probe["router_cls_act_agree"] = F.cosine_similarity(
+                aw[:, 0, :], aw[:, 1:, :].mean(dim=1), dim=-1).mean().detach()
+            pooled = aw.mean(dim=1)
+            k = min(10, int(pooled.shape[-1]))
+            self.attn_probe["router_patch_top10"] = pooled.topk(k, dim=-1).values.sum(dim=-1).mean().detach()
+        except Exception:
+            pass
 
         penalty_mask = torch.zeros((bsz, npatch), device=raw.device, dtype=raw.dtype)
         weighted_chunks: List[torch.Tensor] = []
@@ -294,19 +333,40 @@ class FocalCapPhase2(nn.Module):
         motion_encoder: nn.Module,
         clip_state_dict: Optional[Any] = None,
         use_lora: bool = True,
+        cls_only: bool = False,
         block_dropout_p: float = 0.0,
         attn_probe_every: int = 200,
+        vision_backbone: str = "clip",
+        siglip2_model_path: Optional[str] = None,
     ):
         super().__init__()
+
+        # Which frozen vision tower feeds the per-GOP visual tokens. "clip" uses
+        # the CLIP ViT-B/16 (native CLS token); "siglip2" uses the local SigLIP2
+        # timm checkpoint, whose MAP-pool summary token is the CLS-equivalent.
+        # Either way it's a straight swap: the per-GOP summary token goes into
+        # the same modality projector and GPT-2 (LoRA) prefix.
+        self.vision_backbone = str(vision_backbone).lower()
+
+        # CLS-only baseline: feed GPT-2 just the per-GOP CLIP CLS tokens (no
+        # motion vectors, no Action Encoder / Budget Allocator / Patch Router).
+        # The full pipeline stays intact and is simply bypassed when this is on.
+        self.cls_only = bool(cls_only)
 
         # Probabilistic block dropout (CLS / Action / Patch). 0.0 = disabled.
         # Set to e.g. 0.15 if attribution metrics show GPT-2 is reading mostly
         # one block; this forces it to use all three.
         self.block_dropout_p = float(block_dropout_p)
+        if self.cls_only and self.block_dropout_p > 0.0:
+            logger.warning("cls_only=True -> disabling block_dropout_p (was %.3f).", self.block_dropout_p)
+            self.block_dropout_p = 0.0
         # Compute caption→visual attention attribution every N forward passes.
         # 0 disables. 200 is roughly once every ~7s on this hardware, negligible.
         self.attn_probe_every = int(attn_probe_every)
         self._fwd_step = 0
+        # Set True for one forward to force the GPT-2 attention probe (used on
+        # the first validation batch so the probe report has eval numbers too).
+        self.force_probe = False
 
         self.motion_encoder = motion_encoder
         # Phase-2 must discard Phase-1 teacher heads.
@@ -317,16 +377,25 @@ class FocalCapPhase2(nn.Module):
         self._freeze_module(self.motion_encoder)
 
         self.clip = None
-        if clip_state_dict is not None:
-            if isinstance(clip_state_dict, str):
-                if os.path.isfile(clip_state_dict):
-                    try:
-                        clip_state_dict = torch.jit.load(clip_state_dict, map_location="cpu").state_dict()
-                    except RuntimeError:
-                        clip_state_dict = torch.load(clip_state_dict, map_location="cpu", weights_only=False)
-            if isinstance(clip_state_dict, dict):
-                self.clip = build_clip(clip_state_dict)
-                self._freeze_module(self.clip)
+        self.siglip = None
+        if self.vision_backbone == "siglip2":
+            if not siglip2_model_path:
+                raise ValueError("vision_backbone='siglip2' requires siglip2_model_path.")
+            # Frozen SigLIP2 tower (its MAP-pool summary token is the CLS). No
+            # CLIP is built; same downstream path (projector + GPT-2 LoRA).
+            self.siglip = SigLIP2Backbone(model_path=siglip2_model_path)
+            self._freeze_module(self.siglip)
+        else:
+            if clip_state_dict is not None:
+                if isinstance(clip_state_dict, str):
+                    if os.path.isfile(clip_state_dict):
+                        try:
+                            clip_state_dict = torch.jit.load(clip_state_dict, map_location="cpu").state_dict()
+                        except RuntimeError:
+                            clip_state_dict = torch.load(clip_state_dict, map_location="cpu", weights_only=False)
+                if isinstance(clip_state_dict, dict):
+                    self.clip = build_clip(clip_state_dict)
+                    self._freeze_module(self.clip)
 
         self.action_encoder = ActionEncoder()
         self.budget_allocator = BudgetAllocator()
@@ -394,6 +463,29 @@ class FocalCapPhase2(nn.Module):
         super().train(mode)
         self._set_frozen_eval()
         return self
+
+    def _has_vision_tower(self) -> bool:
+        return self.clip is not None or self.siglip is not None
+
+    def _encode_iframe(self, iframe: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Encode raw I-frames -> (clip_i_cls[b,g,768], clip_i_spatial[b,g,196,768]).
+
+        Online feature extraction (no pre-extraction). The frozen tower runs
+        under no_grad; for SigLIP2 the trainable learnable-token pool runs with
+        grad to synthesize the CLS-equivalent.
+        """
+        bsz, gops = iframe.shape[:2]
+        flat = iframe.reshape(bsz * gops, 3, 224, 224)
+        if self.siglip is not None:
+            cls, spatial = self.siglip(flat)
+            clip_i_cls = cls.view(bsz, gops, 768)
+            clip_i_spatial = spatial.view(bsz, gops, 196, 768)
+        else:
+            with torch.no_grad():
+                out = self.clip.encode_image(flat, output_all_features=True)[1]
+            clip_i_cls = out[:, 0, :].view(bsz, gops, 768)
+            clip_i_spatial = out[:, 1:, :].view(bsz, gops, 196, 768)
+        return clip_i_cls, clip_i_spatial
 
     def _text_embedding_layer(self):
         if hasattr(self.gpt2, "base_model") and hasattr(self.gpt2.base_model, "model"):
@@ -479,6 +571,36 @@ class FocalCapPhase2(nn.Module):
 
         return torch.cat([cls, act, patch], dim=1)
 
+    def _build_cls_only_visual(self, clip_i_cls: torch.Tensor) -> torch.Tensor:
+        # Only the `gops` real CLS tokens enter GPT-2 (one per GOP). No zero
+        # ACTION/PATCH padding: GPT-2 adds positional embeddings to zeros,
+        # turning them into content-free distractor tokens that bleed attention
+        # away from CLS. Downstream prefix lengths derive from visual.shape[1],
+        # so returning only CLS is self-consistent.
+        bsz, gops, _ = clip_i_cls.shape
+        cls_proj = self.modality_projector(clip_i_cls)
+        cls_proj = self.cls_block_ln(cls_proj)
+        t_embed = self.temporal_embed[:, :gops, :]
+        return cls_proj + t_embed + self.type_embed[:, 0:1, :]
+
+    @staticmethod
+    def _within_pairc(tokens: Optional[torch.Tensor], device: torch.device) -> torch.Tensor:
+        # Mean within-sample pairwise cosine across a token axis. Lower = more
+        # diverse tokens. For CLS [B, gops, D] this measures whether the per-GOP
+        # summary tokens are near-duplicates (high => GPT-2 can't tell frames
+        # apart). Returns NaN when there are <2 tokens to compare.
+        if tokens is None or not isinstance(tokens, torch.Tensor) or tokens.ndim != 3 or tokens.shape[1] < 2:
+            return torch.tensor(float("nan"), device=device)
+        try:
+            q = int(tokens.shape[1])
+            t = F.normalize(tokens.float(), dim=-1, eps=1e-8)
+            sim = torch.einsum("bqd,bkd->bqk", t, t)
+            eye = torch.eye(q, dtype=torch.bool, device=tokens.device).unsqueeze(0)
+            off = sim.masked_fill(eye, 0.0)
+            return (off.sum(dim=(1, 2)) / float(q * (q - 1))).mean().detach()
+        except Exception:
+            return torch.tensor(float("nan"), device=device)
+
     def forward(
         self,
         clip_i_cls: Optional[torch.Tensor],
@@ -493,15 +615,11 @@ class FocalCapPhase2(nn.Module):
         input_mask_res: Optional[torch.Tensor] = None,
         iframe: Optional[torch.Tensor] = None,
     ) -> Dict[str, torch.Tensor]:
-        if (clip_i_cls is None or clip_i_spatial is None) and (iframe is None or self.clip is None):
-            raise RuntimeError("Need clip_i_cls/clip_i_spatial or raw iframe with CLIP loaded.")
+        if (clip_i_cls is None or clip_i_spatial is None) and (iframe is None or not self._has_vision_tower()):
+            raise RuntimeError("Need clip_i_cls/clip_i_spatial or raw iframe with a vision tower loaded.")
 
         if clip_i_cls is None or clip_i_spatial is None:
-            bsz, gops = iframe.shape[:2]
-            with torch.no_grad():
-                out = self.clip.encode_image(iframe.view(bsz * gops, 3, 224, 224), output_all_features=True)[1]
-            clip_i_cls = out[:, 0, :].view(bsz, gops, 768)
-            clip_i_spatial = out[:, 1:, :].view(bsz, gops, 196, 768)
+            clip_i_cls, clip_i_spatial = self._encode_iframe(iframe)
 
         clip_i_cls = clip_i_cls.float()
         clip_i_spatial = clip_i_spatial.float()
@@ -516,43 +634,76 @@ class FocalCapPhase2(nn.Module):
             else:
                 valid_gop_mask = (1 - input_mask_gop.long()).bool()
 
-        motion_tokens, residual_tokens = self._extract_motion_residual_tokens(
-            motion_vectors,
-            input_mask_mv,
-            residual,
-            input_mask_res,
-            clip_i_cls,
-        )
+        zero_diag = torch.tensor(0.0, device=clip_i_cls.device)
+        _nan = torch.tensor(float("nan"), device=clip_i_cls.device)
+        # CLS-token diversity is the key cls_only diagnostic: it tells you whether
+        # the per-GOP summary tokens (SigLIP2 MAP-pool or CLIP CLS) are distinct.
+        cls_within_pairc = self._within_pairc(clip_i_cls, clip_i_cls.device)
+        motion_within_pairc = residual_within_pairc = action_within_pairc = _nan
+        patch_within_pairc = _nan
+        ae_attn_motion = ae_attn_residual = ae_patch_top10 = _nan
+        router_cls_act_agree = router_patch_top10 = _nan
+        if self.cls_only:
+            # CLS-only baseline: ignore motion vectors and the whole AGDTR
+            # stack; GPT-2 sees only the per-GOP CLIP CLS tokens.
+            visual = self._build_cls_only_visual(clip_i_cls)
+            budgets = torch.zeros((bsz, gops), device=clip_i_cls.device, dtype=torch.long)
+            gate_mean = zero_diag
+            action_norm = zero_diag
+            budget_mean = zero_diag
+            budget_std = zero_diag
+            patch_diversity = zero_diag
+        else:
+            motion_tokens, residual_tokens = self._extract_motion_residual_tokens(
+                motion_vectors,
+                input_mask_mv,
+                residual,
+                input_mask_res,
+                clip_i_cls,
+            )
 
-        bg_patches = clip_i_spatial.reshape(bsz * gops, 196, 768)
-        action_bg = self.action_encoder(motion_tokens, residual_tokens, bg_patches)
-        action = action_bg.view(bsz, gops, 8, 768)
+            bg_patches = clip_i_spatial.reshape(bsz * gops, 196, 768)
+            action_bg = self.action_encoder(motion_tokens, residual_tokens, bg_patches)
+            action = action_bg.view(bsz, gops, 8, 768)
 
-        budgets = self.budget_allocator(clip_i_cls, action, valid_gop_mask)
-        routed = self.patch_router(clip_i_cls, action, clip_i_spatial, budgets)
+            budgets = self.budget_allocator(clip_i_cls, action, valid_gop_mask)
+            routed = self.patch_router(clip_i_cls, action, clip_i_spatial, budgets)
 
-        # Diagnostics: per-batch health signals for the AGDTR + Action stack.
-        with torch.no_grad():
-            action_norm = action.float().norm(dim=-1).mean()
-            budgets_f = budgets.float()
-            valid_gops = valid_gop_mask.float().sum(dim=1).clamp_min(1.0)
-            budget_mean = (budgets_f.sum(dim=1) / valid_gops).mean()
-            budget_std = budgets_f.std(dim=1, unbiased=False).mean()
-            patch_indices_t = routed["patch_indices"]
-            patch_unique = (patch_indices_t.float().std(dim=1) > 0).float().mean()
-            patch_diversity = torch.tensor(0.0, device=action.device)
-            for b in range(bsz):
-                idx_b = patch_indices_t[b]
-                patch_diversity = patch_diversity + (idx_b.unique().numel() / max(int(idx_b.numel()), 1))
-            patch_diversity = patch_diversity / max(bsz, 1)
+            # Token-diversity + internal-attention probes (defensive: never crash).
+            motion_within_pairc = self._within_pairc(motion_tokens, clip_i_cls.device)
+            residual_within_pairc = self._within_pairc(residual_tokens, clip_i_cls.device)
+            action_within_pairc = self._within_pairc(action_bg, clip_i_cls.device)
+            patch_within_pairc = self._within_pairc(routed["weighted_patches"], clip_i_cls.device)
+            aep = getattr(self.action_encoder, "attn_probe", {}) or {}
+            ae_attn_motion = aep.get("ae_attn_motion", ae_attn_motion)
+            ae_attn_residual = aep.get("ae_attn_residual", ae_attn_residual)
+            ae_patch_top10 = aep.get("ae_patch_top10", ae_patch_top10)
+            rp = getattr(self.patch_router, "attn_probe", {}) or {}
+            router_cls_act_agree = rp.get("router_cls_act_agree", router_cls_act_agree)
+            router_patch_top10 = rp.get("router_patch_top10", router_patch_top10)
 
-        visual = self._build_visual_payload(
-            clip_i_cls=clip_i_cls,
-            action_tokens=action,
-            weighted_patches=routed["weighted_patches"],
-            patch_indices=routed["patch_indices"],
-            patch_gop_ids=routed["patch_gop_ids"],
-        )
+            # Diagnostics: per-batch health signals for the AGDTR + Action stack.
+            with torch.no_grad():
+                action_norm = action.float().norm(dim=-1).mean()
+                budgets_f = budgets.float()
+                valid_gops = valid_gop_mask.float().sum(dim=1).clamp_min(1.0)
+                budget_mean = (budgets_f.sum(dim=1) / valid_gops).mean()
+                budget_std = budgets_f.std(dim=1, unbiased=False).mean()
+                patch_indices_t = routed["patch_indices"]
+                patch_diversity = torch.tensor(0.0, device=action.device)
+                for b in range(bsz):
+                    idx_b = patch_indices_t[b]
+                    patch_diversity = patch_diversity + (idx_b.unique().numel() / max(int(idx_b.numel()), 1))
+                patch_diversity = patch_diversity / max(bsz, 1)
+
+            visual = self._build_visual_payload(
+                clip_i_cls=clip_i_cls,
+                action_tokens=action,
+                weighted_patches=routed["weighted_patches"],
+                patch_indices=routed["patch_indices"],
+                patch_gop_ids=routed["patch_gop_ids"],
+            )
+            gate_mean = routed["gate_mean"]
 
         # Post-projection magnitude probe — tells you whether GPT-2 even SEES
         # each block. If patch_norm collapses near 0, the AGDTR sigmoid gates
@@ -563,8 +714,8 @@ class FocalCapPhase2(nn.Module):
             act_block = visual[:, gops:gops + gops * 8, :]
             patch_block = visual[:, gops + gops * 8:, :]
             cls_norm_post = cls_block.float().norm(dim=-1).mean()
-            act_norm_post = act_block.float().norm(dim=-1).mean()
-            patch_norm_post = patch_block.float().norm(dim=-1).mean()
+            act_norm_post = act_block.float().norm(dim=-1).mean() if act_block.shape[1] > 0 else zero_diag
+            patch_norm_post = patch_block.float().norm(dim=-1).mean() if patch_block.shape[1] > 0 else zero_diag
 
         # Optional block-dropout: during training, randomly suppress one block
         # type so GPT-2 cannot collapse to relying on a single source. Default
@@ -602,7 +753,8 @@ class FocalCapPhase2(nn.Module):
         ], dim=1)
         full_labels = torch.cat([ignore_prefix, text_labels], dim=1)
 
-        request_attn = self.training and self.attn_probe_every > 0 and (self._fwd_step % self.attn_probe_every == 0)
+        request_attn = bool(self.force_probe) or (self.training and self.attn_probe_every > 0 and (self._fwd_step % self.attn_probe_every == 0))
+        self.force_probe = False
         out = self.gpt2(
             inputs_embeds=inputs_embeds,
             attention_mask=full_mask,
@@ -617,8 +769,11 @@ class FocalCapPhase2(nn.Module):
         if request_attn and out.attentions is not None:
             with torch.no_grad():
                 vis_n = visual.shape[1]
-                cls_end = gops
-                act_end = gops + gops * 8
+                # Clamp to actual prefix length: in cls_only the prefix is just
+                # the `gops` CLS tokens, so ACT/PATCH buckets collapse to empty
+                # instead of spilling into VIS_END/BOS/caption columns.
+                cls_end = min(gops, vis_n)
+                act_end = min(gops + gops * 8, vis_n)
                 # Average attention mass over all layers and heads, restricted
                 # to caption-token rows (everything past VIS_END+BOS).
                 tot_cls = tot_act = tot_pat = torch.tensor(0.0, device=visual.device)
@@ -638,7 +793,7 @@ class FocalCapPhase2(nn.Module):
             "logits": out.logits,
             "labels": full_labels,
             "gop_budgets": budgets,
-            "gate_mean": routed["gate_mean"],
+            "gate_mean": gate_mean,
             "action_norm": action_norm,
             "budget_mean": budget_mean,
             "budget_std": budget_std,
@@ -649,6 +804,16 @@ class FocalCapPhase2(nn.Module):
             "attn_cls_mass": cls_attn,
             "attn_act_mass": act_attn,
             "attn_patch_mass": patch_attn,
+            "cls_within_pairc": cls_within_pairc,
+            "patch_within_pairc": patch_within_pairc,
+            "motion_within_pairc": motion_within_pairc,
+            "residual_within_pairc": residual_within_pairc,
+            "action_within_pairc": action_within_pairc,
+            "ae_attn_motion": ae_attn_motion,
+            "ae_attn_residual": ae_attn_residual,
+            "ae_patch_top10": ae_patch_top10,
+            "router_cls_act_agree": router_cls_act_agree,
+            "router_patch_top10": router_patch_top10,
         }
 
     @torch.no_grad()
@@ -669,14 +834,11 @@ class FocalCapPhase2(nn.Module):
         length_penalty: float = 1.0,
     ) -> torch.Tensor:
         self.eval()
-        if (clip_i_cls is None or clip_i_spatial is None) and (iframe is None or self.clip is None):
-            raise RuntimeError("Need clip_i_cls/clip_i_spatial or raw iframe with CLIP loaded.")
+        if (clip_i_cls is None or clip_i_spatial is None) and (iframe is None or not self._has_vision_tower()):
+            raise RuntimeError("Need clip_i_cls/clip_i_spatial or raw iframe with a vision tower loaded.")
 
         if clip_i_cls is None or clip_i_spatial is None:
-            bsz, gops = iframe.shape[:2]
-            out = self.clip.encode_image(iframe.view(bsz * gops, 3, 224, 224), output_all_features=True)[1]
-            clip_i_cls = out[:, 0, :].view(bsz, gops, 768)
-            clip_i_spatial = out[:, 1:, :].view(bsz, gops, 196, 768)
+            clip_i_cls, clip_i_spatial = self._encode_iframe(iframe)
 
         clip_i_cls = clip_i_cls.float()
         clip_i_spatial = clip_i_spatial.float()
@@ -688,29 +850,32 @@ class FocalCapPhase2(nn.Module):
         else:
             valid_gop_mask = (~input_mask_gop.bool()) if input_mask_gop.dtype == torch.bool else (1 - input_mask_gop.long()).bool()
 
-        motion_tokens, residual_tokens = self._extract_motion_residual_tokens(
-            motion_vectors,
-            input_mask_mv,
-            residual,
-            input_mask_res,
-            clip_i_cls,
-        )
+        if self.cls_only:
+            visual = self._build_cls_only_visual(clip_i_cls)
+        else:
+            motion_tokens, residual_tokens = self._extract_motion_residual_tokens(
+                motion_vectors,
+                input_mask_mv,
+                residual,
+                input_mask_res,
+                clip_i_cls,
+            )
 
-        action = self.action_encoder(
-            motion_tokens,
-            residual_tokens,
-            clip_i_spatial.view(bsz * gops, 196, 768),
-        ).view(bsz, gops, 8, 768)
+            action = self.action_encoder(
+                motion_tokens,
+                residual_tokens,
+                clip_i_spatial.view(bsz * gops, 196, 768),
+            ).view(bsz, gops, 8, 768)
 
-        budgets = self.budget_allocator(clip_i_cls, action, valid_gop_mask)
-        routed = self.patch_router(clip_i_cls, action, clip_i_spatial, budgets)
-        visual = self._build_visual_payload(
-            clip_i_cls=clip_i_cls,
-            action_tokens=action,
-            weighted_patches=routed["weighted_patches"],
-            patch_indices=routed["patch_indices"],
-            patch_gop_ids=routed["patch_gop_ids"],
-        )
+            budgets = self.budget_allocator(clip_i_cls, action, valid_gop_mask)
+            routed = self.patch_router(clip_i_cls, action, clip_i_spatial, budgets)
+            visual = self._build_visual_payload(
+                clip_i_cls=clip_i_cls,
+                action_tokens=action,
+                weighted_patches=routed["weighted_patches"],
+                patch_indices=routed["patch_indices"],
+                patch_gop_ids=routed["patch_gop_ids"],
+            )
 
         vis_end = self.vis_end.expand(bsz, -1, -1)
         bos_id = self.gpt2.config.bos_token_id
